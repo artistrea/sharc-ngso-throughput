@@ -191,7 +191,7 @@ td.num { font-family: var(--font-mono); font-size: 0.8125rem; font-variant-numer
   <span class="k">ngso_systems</span>:                           <span class="c"># list: one per operator</span>
     - label, n_co_channel, gso_protection_avoidance_angle
       selection_strategy?, minimum_elevation?, center_freq_GHz?, bandwidth_MHz?
-      <span class="k">tx_model</span>: { model, pfd_at_ref_bandwidth_dBW_m2 }
+      <span class="k">tx_model</span>: { model, pfd_at_ref_bandwidth_dBW_m2, mask_files }
       <span class="k">orbits</span>:                             <span class="c"># list: one per shell</span>
         - n_planes, sats_per_plane, inclination_deg, perigee_alt_km, apogee_alt_km, phasing_deg, …
   <span class="k">gso_links</span>:                              <span class="c"># list: one per victim link × location</span>
@@ -319,8 +319,9 @@ pip install -e .</pre>
       <div class="tablewrap"><table>
         <thead><tr><th>Key</th><th>Unit</th><th>Status</th><th>Example</th><th>Meaning</th></tr></thead>
         <tbody>
-          <tr><td><code>model</code></td><td class="unit">-</td><td><span class="pill opt">default</span></td><td class="num">CONSTANT_PFD_AT_GND</td><td>The only model implemented. Every selected satellite delivers the same PFD at the earth station.</td></tr>
-          <tr><td><code>pfd_at_ref_bandwidth_dBW_m2</code></td><td class="unit">dBW/m² in ref BW</td><td><span class="pill opt">default −113</span></td><td class="num">-115.0</td><td>PFD at the ground per <code>ref_bandwidth_Hz</code>.</td></tr>
+          <tr><td><code>model</code></td><td class="unit">-</td><td><span class="pill opt">default</span></td><td class="num">CONSTANT_PFD_AT_GND</td><td><code>CONSTANT_PFD_AT_GND</code>: every selected satellite delivers <code>pfd_at_ref_bandwidth_dBW_m2</code> at the earth station. <code>PFD_MASK</code>: each selected satellite delivers the pfd of its orbit's Rec. ITU-R S.1503-3 (latitude, azimuth, elevation) mask towards the earth station.</td></tr>
+          <tr><td><code>pfd_at_ref_bandwidth_dBW_m2</code></td><td class="unit">dBW/m² in ref BW</td><td><span class="pill opt">default −113</span></td><td class="num">-115.0</td><td>PFD at the ground per <code>ref_bandwidth_Hz</code>. Used by <code>CONSTANT_PFD_AT_GND</code>.</td></tr>
+          <tr><td><code>mask_files</code></td><td class="unit">list of paths</td><td><span class="pill opt">PFD_MASK only</span></td><td class="num">[masks/shell0.npz, …]</td><td>One pfd mask (.npz: <code>lat_deg</code>, <code>azimuth_deg</code>, <code>elevation_deg</code>, <code>pfd_dBW_m2[lat, az, el]</code>, <code>ref_bandwidth_Hz</code>) per entry of <code>orbits</code>, same order. Nearest-latitude table, bilinear interpolation in azimuth/elevation, last valid value outside the table (S.1503-3 § C4.1, § D5.1.5). Converted to <code>ref_bandwidth_Hz</code> assuming a flat spectrum.</td></tr>
         </tbody>
       </table></div>
     </section>

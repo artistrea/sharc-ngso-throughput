@@ -239,15 +239,22 @@
         "model": {
           "type": "string",
           "enum": [
-            "CONSTANT_PFD_AT_GND"
+            "CONSTANT_PFD_AT_GND",
+            "PFD_MASK"
           ],
           "default": "CONSTANT_PFD_AT_GND",
-          "description": "Only CONSTANT_PFD_AT_GND is implemented: every selected satellite produces the same PFD at the earth station."
+          "description": "CONSTANT_PFD_AT_GND: every selected satellite produces pfd_at_ref_bandwidth_dBW_m2 at the earth station. PFD_MASK: each selected satellite produces the pfd of its orbit's Rec. ITU-R S.1503-3 (latitude, azimuth, elevation) mask towards the earth station (see mask_files)."
         },
         "pfd_at_ref_bandwidth_dBW_m2": {
           "type": "number",
           "default": -113.0,
-          "description": "PFD at the ground [dBW/m^2 in ref_bandwidth_Hz]."
+          "description": "PFD at the ground [dBW/m^2 in ref_bandwidth_Hz]. Used by CONSTANT_PFD_AT_GND."
+        },
+        "mask_files": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "default": null,
+          "description": "PFD_MASK only: one pfd mask file (.npz: lat_deg, azimuth_deg, elevation_deg, pfd_dBW_m2[lat, az, el], ref_bandwidth_Hz) per entry of orbits, in the same order. Nearest-latitude table, bilinear interpolation in azimuth/elevation, last valid value outside the table (S.1503-3 § C4.1, § D5.1.5). Values are converted to ref_bandwidth_Hz assuming a flat spectrum. Relative paths are relative to the working directory."
         }
       }
     },
