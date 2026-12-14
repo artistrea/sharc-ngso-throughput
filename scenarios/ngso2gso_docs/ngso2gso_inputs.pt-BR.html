@@ -193,7 +193,7 @@ td.num { font-family: var(--font-mono); font-size: 0.8125rem; font-variant-numer
   <span class="k">ngso_systems</span>:                           <span class="c"># lista: um por operador</span>
     - label, n_co_channel, gso_protection_avoidance_angle
       selection_strategy?, minimum_elevation?, center_freq_GHz?, bandwidth_MHz?
-      <span class="k">tx_model</span>: { model, pfd_at_ref_bandwidth_dBW_m2 }
+      <span class="k">tx_model</span>: { model, pfd_at_ref_bandwidth_dBW_m2, mask_files }
       <span class="k">orbits</span>:                             <span class="c"># lista: uma por camada orbital</span>
         - n_planes, sats_per_plane, inclination_deg, perigee_alt_km, apogee_alt_km, phasing_deg, …
   <span class="k">gso_links</span>:                              <span class="c"># lista: um por enlace vítima × localidade</span>
@@ -334,8 +334,9 @@ pip install -e .</pre>
       <div class="tablewrap"><table>
         <thead><tr><th>Chave</th><th>Unidade</th><th>Situação</th><th>Exemplo</th><th>Significado</th></tr></thead>
         <tbody>
-          <tr><td><code>model</code></td><td class="unit">-</td><td><span class="pill opt">padrão</span></td><td class="num">CONSTANT_PFD_AT_GND</td><td>Único modelo implementado. Todo satélite selecionado entrega a mesma PFD na estação terrena.</td></tr>
-          <tr><td><code>pfd_at_ref_bandwidth_dBW_m2</code></td><td class="unit">dBW/m² na banda de ref.</td><td><span class="pill opt">padrão −113</span></td><td class="num">-115.0</td><td>PFD no solo por <code>ref_bandwidth_Hz</code>.</td></tr>
+          <tr><td><code>model</code></td><td class="unit">-</td><td><span class="pill opt">padrão</span></td><td class="num">CONSTANT_PFD_AT_GND</td><td><code>CONSTANT_PFD_AT_GND</code>: todo satélite selecionado entrega <code>pfd_at_ref_bandwidth_dBW_m2</code> na estação terrena. <code>PFD_MASK</code>: cada satélite selecionado entrega a pfd da máscara Rec. ITU-R S.1503-3 (latitude, azimute, elevação) da sua órbita em direção à estação terrena.</td></tr>
+          <tr><td><code>pfd_at_ref_bandwidth_dBW_m2</code></td><td class="unit">dBW/m² na banda de ref.</td><td><span class="pill opt">padrão −113</span></td><td class="num">-115.0</td><td>PFD no solo por <code>ref_bandwidth_Hz</code>. Usada por <code>CONSTANT_PFD_AT_GND</code>.</td></tr>
+          <tr><td><code>mask_files</code></td><td class="unit">lista de caminhos</td><td><span class="pill opt">só PFD_MASK</span></td><td class="num">[masks/shell0.npz, …]</td><td>Uma máscara de pfd (.npz: <code>lat_deg</code>, <code>azimuth_deg</code>, <code>elevation_deg</code>, <code>pfd_dBW_m2[lat, az, el]</code>, <code>ref_bandwidth_Hz</code>) por entrada de <code>orbits</code>, na mesma ordem. Tabela da latitude mais próxima, interpolação bilinear em azimute/elevação, último valor válido fora da tabela (S.1503-3 § C4.1, § D5.1.5). Convertida para <code>ref_bandwidth_Hz</code> supondo espectro plano.</td></tr>
         </tbody>
       </table></div>
     </section>
