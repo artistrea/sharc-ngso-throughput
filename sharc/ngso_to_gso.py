@@ -19,7 +19,7 @@ from sharc.support.geometry import (
     SimulatorGeometry, ENUReferenceFrame, DWNReferenceFrame, plot_geom
 )
 from sharc.satellite.ngso.orbit_model import OrbitModel
-from sharc.satellite.ngso.pfd_mask import PfdMask
+from sharc.satellite.ngso.pfd_mask import PfdMask, PfdMaskSet
 from dataclasses import dataclass
 import numpy as np
 from tqdm import tqdm
@@ -616,40 +616,36 @@ def _select_satellite_indices(
 
 def _load_pfd_masks(
     sys: ParametersNGSO, ref_bandwidth_Hz: float
-) -> tuple[list[PfdMask], np.ndarray, np.ndarray] | None:
+) -> PfdMaskSet | None:
     """
-    For a PFD_MASK system: its masks (one per orbit), the orbit index of each
-    satellite (in the order the satellites are stacked) and, per orbit, the
-    dB to add to convert the mask's reference bandwidth to ref_bandwidth_Hz
-    (flat spectrum). None for other tx models.
+    For a PFD_MASK system: its masks with, per satellite (in the order the
+    satellites are stacked), the mask of its orbit and the dB that converts
+    the mask's reference bandwidth to ref_bandwidth_Hz (flat spectrum).
+    A file used by several orbits is loaded once. None for other tx models.
     """
     if sys.tx_model.model != "PFD_MASK":
         return None
-    masks = [PfdMask.load(f) for f in sys.tx_model.mask_files]
-    orbit_of_sat = np.concatenate([
-        np.full(p.n_planes * p.sats_per_plane, k)
+    files = list(dict.fromkeys(str(f) for f in sys.tx_model.mask_files))
+    masks = [PfdMask.load(f) for f in files]
+    mask_of_orbit = [files.index(str(f)) for f in sys.tx_model.mask_files]
+    mask_of_sat = np.concatenate([
+        np.full(p.n_planes * p.sats_per_plane, mask_of_orbit[k])
         for k, p in enumerate(sys.orbits)
     ])
     bw_db = np.array([
         10 * np.log10(ref_bandwidth_Hz / m.ref_bandwidth_Hz) for m in masks
     ])
-    return masks, orbit_of_sat, bw_db
+    return PfdMaskSet(masks, mask_of_sat, bw_db)
 
 
 def _mask_pfd(
-    mask_info: tuple[list[PfdMask], np.ndarray, np.ndarray],
+    mask_info: PfdMaskSet,
     sat_ecef: np.ndarray,
     sat_idx: np.ndarray,
     es_ecef: np.ndarray,
 ) -> np.ndarray:
     """pfd [dBW/m^2 in ref bandwidth] of the satellites sat_idx at es_ecef."""
-    masks, orbit_of_sat, bw_db = mask_info
-    pfd = np.empty(len(sat_idx))
-    orbits = orbit_of_sat[sat_idx]
-    for k in np.unique(orbits):
-        sel = orbits == k
-        pfd[sel] = masks[k].pfd_towards(sat_ecef[sel], es_ecef) + bw_db[k]
-    return pfd
+    return mask_info.pfd_towards(sat_ecef, sat_idx, es_ecef)
 
 
 def run_simulation(
@@ -774,9 +770,14 @@ def run_simulation(
                 ref_ctx = ctx_group[0]
 
                 # NGSO positions (and elevations) only depend on the earth
-                # station location, so compute them once per group
+                # station location, so compute them once per group. Only the
+                # satellites above the system's minimum elevation can be
+                # selected, so the per-link off-axis angles are computed for
+                # those only (cand_per_sys: their indices, ascending).
                 ngso_geom_per_sys = []
                 elevation_per_sys = []
+                cand_per_sys = []
+                cand_geom_per_sys = []
                 for k in range(len(par.ngso_systems)):
                     x, y, z = ngso_ecef[k]
                     nx, ny, nz = ref_ctx.global_coord_sys.ecef2enu(
@@ -788,6 +789,14 @@ def run_simulation(
                     elevation_per_sys.append(
                         ref_ctx.es_geom.get_local_elevation(ngso_geom)[0]
                     )
+                    cand = np.flatnonzero(
+                        elevation_per_sys[k]
+                        > par.ngso_systems[k].minimum_elevation
+                    )
+                    cand_geom = SimulatorGeometry(len(cand))
+                    cand_geom.set_global_coords(nx[cand], ny[cand], nz[cand])
+                    cand_per_sys.append(cand)
+                    cand_geom_per_sys.append(cand_geom)
 
                     if not already_plotted and DEBUG:
                         already_plotted = True
@@ -805,12 +814,15 @@ def run_simulation(
                         # computed per link, not per earth station.
                         # Each system selects its own co-channel satellites,
                         # avoiding this link's GSO satellite.
-                        off_axis = ctx.es_geom.get_off_axis_angle(
-                            ngso_geom_per_sys[k]
+                        cand = cand_per_sys[k]
+                        off_cand = ctx.es_geom.get_off_axis_angle(
+                            cand_geom_per_sys[k]
                         )[0]
-                        idx = _select_satellite_indices(
-                            sys, off_axis, elevation_per_sys[k], step_rng
+                        sel = _select_satellite_indices(
+                            sys, off_cand, elevation_per_sys[k][cand],
+                            step_rng
                         )
+                        idx = cand[sel]
                         pfd_per_sat = None
                         if mask_info_per_sys[k] is not None:
                             x, y, z = ngso_ecef[k]
@@ -823,7 +835,7 @@ def run_simulation(
                             )
                         interf_pow_per_system[sys.label] = (
                             _compute_system_interference(
-                                ctx, sys, off_axis[idx],
+                                ctx, sys, off_cand[sel],
                                 rain_att, overlap_db[ctx.label][k],
                                 pfd_per_sat,
                             )
