@@ -116,6 +116,75 @@ def _bracket(axis: np.ndarray, x) -> tuple[np.ndarray, np.ndarray]:
     return i, w
 
 
+class PfdMaskSet:
+    """
+    The masks of one system, the mask of each satellite (mask_of_sat) and a
+    dB offset per mask (offset_db, e.g. the reference-bandwidth conversion). pfd_towards looks up any mix
+    of satellites in one vectorized call: the tables are flattened into one
+    array and, when all masks share their azimuth / elevation axes, the
+    interpolation is done once for all satellites (the per-mask Python loop
+    dominated the run time: a few satellites per mask, many tiny numpy calls).
+    Same lookup rules and arithmetic as PfdMask.pfd.
+    """
+
+    def __init__(  # noqa: D107
+        self, masks: list[PfdMask], mask_of_sat: np.ndarray,
+        offset_db: np.ndarray,
+    ):
+        self.masks = list(masks)
+        self.mask_of_sat = np.asarray(mask_of_sat, dtype=int)
+        self.offset_db = np.asarray(offset_db, dtype=float)
+        m0 = self.masks[0]
+        self.shared_axes = all(
+            np.array_equal(m.azimuth_deg, m0.azimuth_deg)
+            and np.array_equal(m.elevation_deg, m0.elevation_deg)
+            for m in self.masks
+        )
+        if not self.shared_axes:
+            return
+        self.azimuth_deg, self.elevation_deg = m0.azimuth_deg, m0.elevation_deg
+        self.n_az, self.n_el = len(self.azimuth_deg), len(self.elevation_deg)
+        self.table_start = np.cumsum(
+            [0] + [m.pfd_dBW_m2.size for m in self.masks[:-1]]
+        )
+        self.table = np.concatenate([m.pfd_dBW_m2.ravel() for m in self.masks])
+        # latitude axes padded with +inf, which is never the nearest
+        n_lat = max(len(m.lat_deg) for m in self.masks)
+        self.lat_deg = np.full((len(self.masks), n_lat), np.inf)
+        for k, m in enumerate(self.masks):
+            self.lat_deg[k, :len(m.lat_deg)] = m.lat_deg
+        for m in self.masks:            # the flat table holds the values
+            m.pfd_dBW_m2 = None
+
+    def pfd_towards(
+        self, sat_ecef: np.ndarray, sat_idx: np.ndarray,
+        ground_ecef: np.ndarray,
+    ) -> np.ndarray:
+        """
+        pfd [dBW/m^2] plus offset_db of the satellites sat_idx (positions
+        sat_ecef, shape (n, 3)) at the ground point ground_ecef (shape (3,)).
+        """
+        k = self.mask_of_sat[sat_idx]
+        if not self.shared_axes:
+            pfd = np.empty(len(k))
+            for j in np.unique(k):
+                sel = k == j
+                pfd[sel] = self.masks[j].pfd_towards(sat_ecef[sel], ground_ecef)
+            return pfd + self.offset_db[k]
+        lat, az, el = satellite_mask_angles(sat_ecef, ground_ecef)
+        li = np.abs(lat[:, None] - self.lat_deg[k]).argmin(axis=-1)
+        ia, wa = _bracket(self.azimuth_deg, az)
+        ie, we = _bracket(self.elevation_deg, el)
+        b = self.table_start[k] + (li * self.n_az + ia) * self.n_el + ie
+        t = self.table
+        return (
+            (1 - wa) * (1 - we) * t[b]
+            + wa * (1 - we) * t[b + self.n_el]
+            + (1 - wa) * we * t[b + 1]
+            + wa * we * t[b + self.n_el + 1]
+        ) + self.offset_db[k]
+
+
 def satellite_mask_angles(
     sat_ecef: np.ndarray, ground_ecef: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -123,23 +192,27 @@ def satellite_mask_angles(
     Latitude of each satellite and azimuth / elevation of the ground point as
     seen from it, in the satellite frame of S.1503-3 § D6.4.5 (degrees).
     The latitude is geocentric (spherical Earth, as in S.1503 § D6).
+    Cross and dot products are written per component (np.cross on a few
+    points costs more than the arithmetic).
     """
     s = np.atleast_2d(np.asarray(sat_ecef, dtype=float))
-    g = np.asarray(ground_ecef, dtype=float).reshape(1, 3)
-    r = np.linalg.norm(s, axis=-1, keepdims=True)
-    s_hat = s / r
-    lat = np.degrees(np.arcsin(np.clip(s_hat[:, 2], -1, 1)))
+    g = np.asarray(ground_ecef, dtype=float).reshape(3)
+    sx, sy, sz = s[:, 0], s[:, 1], s[:, 2]
+    r = np.sqrt(sx * sx + sy * sy + sz * sz)
+    sx, sy, sz = sx / r, sy / r, sz / r             # unit vector; nadir = -s
+    lat = np.degrees(np.arcsin(np.clip(sz, -1, 1)))
 
-    y = -s_hat                                      # nadir
-    x = np.cross(np.array([0.0, 0.0, 1.0]), s_hat)  # east
-    x_norm = np.linalg.norm(x, axis=-1, keepdims=True)
-    # over a pole east is undefined: use any horizontal direction
-    x = np.where(x_norm > 1e-12, x / np.where(x_norm > 0, x_norm, 1),
-                 np.array([0.0, 1.0, 0.0]))
-    z = np.cross(s_hat, x)                          # north
+    # east = z_axis x s_hat = (-sy, sx, 0); over a pole use (0, 1, 0)
+    xn = np.sqrt(sy * sy + sx * sx)
+    ok = xn > 1e-12
+    safe = np.where(ok, xn, 1.0)
+    ex, ey = np.where(ok, -sy / safe, 0.0), np.where(ok, sx / safe, 1.0)
+    # north = s_hat x east (east has no z component)
+    nx, ny, nz = -sz * ey, sz * ex, sx * ey - sy * ex
 
-    v = g - s
-    v = v / np.linalg.norm(v, axis=-1, keepdims=True)
-    az = np.degrees(np.arctan2((v * x).sum(-1), (v * y).sum(-1)))
-    el = np.degrees(np.arcsin(np.clip((v * z).sum(-1), -1, 1)))
+    vx, vy, vz = g[0] - s[:, 0], g[1] - s[:, 1], g[2] - s[:, 2]
+    vn = np.sqrt(vx * vx + vy * vy + vz * vz)
+    vx, vy, vz = vx / vn, vy / vn, vz / vn
+    az = np.degrees(np.arctan2(vx * ex + vy * ey, -(vx * sx + vy * sy + vz * sz)))
+    el = np.degrees(np.arcsin(np.clip(vx * nx + vy * ny + vz * nz, -1, 1)))
     return lat, az, el
