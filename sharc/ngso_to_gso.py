@@ -1,5 +1,6 @@
 import itur
 import pyarrow as pa
+from numba import njit
 import pyarrow.parquet as pq
 import pandas as pd
 import json
@@ -479,11 +480,18 @@ def _group_contexts_by_earth_station(
     return groups
 
 
+@njit(cache=True)
+def _lin_sum_db_kernel(values_db):
+    total = 0.0
+    for v in values_db:
+        total += 10.0 ** (v / 10.0)
+    return 10.0 * np.log10(total)
+
+
 def _lin_sum_db(values_db) -> float:
     """Power sum of dB values. Empty input / all -inf gives -inf."""
-    values_db = np.asarray(values_db, dtype=float)
-    with np.errstate(divide="ignore"):
-        return float(10 * np.log10(np.sum(10 ** (values_db / 10))))
+    values = np.asarray(values_db, dtype=np.float64).ravel()
+    return float(_lin_sum_db_kernel(values))
 
 
 def _compute_system_interference(

@@ -5,6 +5,7 @@ from sharc.satellite.ngso.constants import EARTH_RADIUS_M
 from sharc.support.sharc_geom import cartesian_to_polar, polar_to_cartesian
 import scipy
 import numpy as np
+from numba import njit
 from dataclasses import dataclass
 from abc import ABC
 
@@ -121,17 +122,12 @@ class GlobalGeometry(ABC):
         np.array
             3D distance matrix between stations.
         """
-        dx = np.subtract.outer(self.x_global, other.x_global).astype(np.float64)
-        dy = np.subtract.outer(self.y_global, other.y_global).astype(np.float64)
-        dz = np.subtract.outer(self.z_global, other.z_global).astype(np.float64)
-        np.square(dx, out=dx)
-        np.square(dy, out=dy)
-        np.square(dz, out=dz)
-        np.sqrt(
-            dx + dy + dz,
-            out=dx
+        return _distance_3d_kernel(
+            np.asarray(self.x_global, dtype=np.float64), np.asarray(self.y_global, dtype=np.float64),
+            np.asarray(self.z_global, dtype=np.float64),
+            np.asarray(other.x_global, dtype=np.float64), np.asarray(other.y_global, dtype=np.float64),
+            np.asarray(other.z_global, dtype=np.float64),
         )
-        return dx
 
     def get_global_dist_angles_wrap_around(self, other) -> np.array:
         """Calculate distances and angles using the wrap-around technique.
@@ -259,24 +255,12 @@ class GlobalGeometry(ABC):
             theta is calculated with respect to z counter-clockwise).
         """
 
-        # malloc
-        dx = (other.x_global - self.x_global[:, np.newaxis]).astype(np.float64)
-        dy = (other.y_global - self.y_global[:, np.newaxis]).astype(np.float64)
-        dz = (other.z_global - self.z_global[:, np.newaxis]).astype(np.float64)
-
-        dist = self.get_3d_distance_to(other)
-
-        # NOTE: doing in place calculations
-        phi = np.rad2deg(np.arctan2(dy, dx, out=dx), out=dx)
-        # delete reference dx
-        del dx
-
-        # in place calculations
-        theta = np.rad2deg(np.arccos(np.clip(dz / dist, -1.0, 1.0, out=dz), out=dz), out=dz)
-        # delete reference dz
-        del dz
-
-        return phi, theta
+        return _pointing_vector_kernel(
+            np.asarray(self.x_global, dtype=np.float64), np.asarray(self.y_global, dtype=np.float64),
+            np.asarray(self.z_global, dtype=np.float64),
+            np.asarray(other.x_global, dtype=np.float64), np.asarray(other.y_global, dtype=np.float64),
+            np.asarray(other.z_global, dtype=np.float64),
+        )
 
     def get_off_axis_angle(self, other: "GlobalGeometry") -> np.array:
         """Calculate the off-axis angle between this manager's stations and another's.
@@ -291,22 +275,95 @@ class GlobalGeometry(ABC):
         np.array
             Off-axis angle matrix (degrees).
         """
-        Az, b = self.get_global_pointing_vector_to(other)
-        Az0 = self.pointn_azim_global
-
-        a = 90 - self.pointn_elev_global[:, np.newaxis]
-        C = Az0[:, np.newaxis] - Az
-
-        cos_phi = np.cos(np.radians(a)) * np.cos(np.radians(b)) \
-            + np.sin(np.radians(a)) * np.sin(np.radians(b)) * np.cos(np.radians(C))
-        phi = np.arccos(
-            # imprecision may accumulate enough for numbers to be slightly out
-            # of arccos range
-            np.clip(cos_phi, -1., 1.)
+        f64 = np.float64
+        return _off_axis_angle_kernel(
+            np.asarray(self.x_global, dtype=f64), np.asarray(self.y_global, dtype=f64),
+            np.asarray(self.z_global, dtype=f64),
+            np.asarray(self.pointn_azim_global, dtype=f64),
+            np.asarray(self.pointn_elev_global, dtype=f64),
+            np.asarray(other.x_global, dtype=f64), np.asarray(other.y_global, dtype=f64),
+            np.asarray(other.z_global, dtype=f64),
         )
-        phi_deg = np.degrees(phi)
 
-        return phi_deg
+
+@njit(cache=True)
+def _local_distance_kernel(R, t, lx, ly, lz, gx, gy, gz):
+    """Points (gx, gy, gz) in each of the N local frames (R[n] @ p + t[n],
+    rotation and translation broadcast when only one is given), then the
+    horizontal distance to and height above each local station (lx, ly, lz).
+    Returns dist2d and z_dist, each of shape (N, len(gx))."""
+    n = lx.shape[0]
+    m = gx.shape[0]
+    nr, nt = R.shape[0], t.shape[0]
+    dist2d = np.empty((n, m))
+    z_dist = np.empty((n, m))
+    for i in range(n):
+        r = R[i if nr > 1 else 0]
+        tr = t[i if nt > 1 else 0]
+        for j in range(m):
+            px, py, pz = gx[j], gy[j], gz[j]
+            x = r[0, 0] * px + r[0, 1] * py + r[0, 2] * pz + tr[0]
+            y = r[1, 0] * px + r[1, 1] * py + r[1, 2] * pz + tr[1]
+            z = r[2, 0] * px + r[2, 1] * py + r[2, 2] * pz + tr[2]
+            dx = x - lx[i]
+            dy = y - ly[i]
+            dist2d[i, j] = np.sqrt(dx * dx + dy * dy)
+            z_dist[i, j] = z - lz[i]
+    return dist2d, z_dist
+
+
+@njit(cache=True)
+def _distance_3d_kernel(sx, sy, sz, ox, oy, oz):
+    """3D distance, shape (len(sx), len(ox))."""
+    n, m = sx.shape[0], ox.shape[0]
+    out = np.empty((n, m))
+    for i in range(n):
+        for j in range(m):
+            dx = sx[i] - ox[j]
+            dy = sy[i] - oy[j]
+            dz = sz[i] - oz[j]
+            out[i, j] = np.sqrt(dx * dx + dy * dy + dz * dz)
+    return out
+
+
+@njit(cache=True)
+def _pointing_vector_kernel(sx, sy, sz, ox, oy, oz):
+    """phi (from x, counter-clockwise) and theta (from z) in degrees, each of
+    shape (len(sx), len(ox))."""
+    n, m = sx.shape[0], ox.shape[0]
+    phi = np.empty((n, m))
+    theta = np.empty((n, m))
+    for i in range(n):
+        for j in range(m):
+            dx = ox[j] - sx[i]
+            dy = oy[j] - sy[i]
+            dz = oz[j] - sz[i]
+            dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+            phi[i, j] = np.rad2deg(np.arctan2(dy, dx))
+            theta[i, j] = np.rad2deg(np.arccos(min(max(dz / dist, -1.0), 1.0)))
+    return phi, theta
+
+
+@njit(cache=True)
+def _off_axis_angle_kernel(sx, sy, sz, azim0, elev0, ox, oy, oz):
+    """Off-axis angle (deg), shape (len(sx), len(ox)): same steps as
+    get_global_pointing_vector_to followed by the spherical law of cosines."""
+    n, m = sx.shape[0], ox.shape[0]
+    out = np.empty((n, m))
+    for i in range(n):
+        a = np.radians(90 - elev0[i])
+        cos_a, sin_a = np.cos(a), np.sin(a)
+        for j in range(m):
+            dx = ox[j] - sx[i]
+            dy = oy[j] - sy[i]
+            dz = oz[j] - sz[i]
+            dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+            az = np.rad2deg(np.arctan2(dy, dx))
+            b = np.radians(np.rad2deg(np.arccos(min(max(dz / dist, -1.0), 1.0))))
+            c = np.radians(azim0[i] - az)
+            cos_phi = cos_a * np.cos(b) + sin_a * np.sin(b) * np.cos(c)
+            out[i, j] = np.degrees(np.arccos(min(max(cos_phi, -1.0), 1.0)))
+    return out
 
 
 @dataclass(frozen=True)
@@ -891,17 +948,16 @@ class SimulatorGeometry(GlobalGeometry):
         if not self.uses_local_coords:
             return self.get_global_distance_to(other)
 
-        p_global = np.stack([other.x_global, other.y_global, other.z_global], axis=-1)
-        other_local = self._global2local_points_permutation(
-            p_global,
+        f64 = np.float64
+        transform = self.global2local
+        dist2d, z_dist = _local_distance_kernel(
+            np.asarray(transform.rot.as_matrix(), dtype=f64).reshape(-1, 3, 3),
+            np.asarray(transform.t, dtype=f64),
+            np.asarray(self.x_local, dtype=f64), np.asarray(self.y_local, dtype=f64),
+            np.asarray(self.z_local, dtype=f64),
+            np.asarray(other.x_global, dtype=f64), np.asarray(other.y_global, dtype=f64),
+            np.asarray(other.z_global, dtype=f64),
         )
-        own_local = np.stack([self.x_local, self.y_local, np.zeros_like(self.z_local)], axis=-1)
-
-        if return_z_dist:
-            z_dist = other_local[..., 2] - self.z_local[:, None]
-        other_local[..., 2] = 0.
-
-        dist2d = np.sqrt(np.sum(np.power(other_local - own_local[:, None, :], 2), axis=-1))
 
         if return_z_dist:
             return dist2d, z_dist
