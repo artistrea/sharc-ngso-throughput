@@ -191,14 +191,20 @@
       "properties": {
         "model": {
           "type": "string",
-          "enum": ["CONSTANT_PFD_AT_GND"],
+          "enum": ["CONSTANT_PFD_AT_GND", "PFD_MASK"],
           "default": "CONSTANT_PFD_AT_GND",
-          "description": "Único modelo implementado: todo satélite selecionado produz a mesma PFD na estação terrena."
+          "description": "CONSTANT_PFD_AT_GND: todo satélite selecionado produz pfd_at_ref_bandwidth_dBW_m2 na estação terrena. PFD_MASK: cada satélite selecionado produz a pfd da máscara Rec. ITU-R S.1503-3 (latitude, azimute, elevação) da sua órbita em direção à estação terrena (ver mask_files)."
         },
         "pfd_at_ref_bandwidth_dBW_m2": {
           "type": "number",
           "default": -113.0,
-          "description": "PFD no solo [dBW/m^2 em ref_bandwidth_Hz]."
+          "description": "PFD no solo [dBW/m^2 em ref_bandwidth_Hz]. Usada por CONSTANT_PFD_AT_GND."
+        },
+        "mask_files": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "default": null,
+          "description": "Só para PFD_MASK: um arquivo de máscara de pfd (.npz: lat_deg, azimuth_deg, elevation_deg, pfd_dBW_m2[lat, az, el], ref_bandwidth_Hz) por entrada de orbits, na mesma ordem. Tabela da latitude mais próxima, interpolação bilinear em azimute/elevação, último valor válido fora da tabela (S.1503-3 § C4.1, § D5.1.5). Os valores são convertidos para ref_bandwidth_Hz supondo espectro plano. Caminhos relativos são relativos ao diretório de trabalho."
         }
       }
     },

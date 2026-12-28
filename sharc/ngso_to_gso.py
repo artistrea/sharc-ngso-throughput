@@ -19,6 +19,7 @@ from sharc.support.geometry import (
     SimulatorGeometry, ENUReferenceFrame, DWNReferenceFrame, plot_geom
 )
 from sharc.satellite.ngso.orbit_model import OrbitModel
+from sharc.satellite.ngso.pfd_mask import PfdMask
 from dataclasses import dataclass
 import numpy as np
 from tqdm import tqdm
@@ -348,6 +349,9 @@ class GSOLinkContext:
     # Rain attenuation inverse CCDF callable
     rain_inv_ccdf: object       # callable: p -> attenuation [dB]
 
+    # Earth station position, ECEF [m] (for pfd masks)
+    es_ecef: np.ndarray = None
+
 
 def _build_gso_link_context(
     gso_par: ParametersGSO,
@@ -440,6 +444,9 @@ def _build_gso_link_context(
         fspl_dB=fspl_dB,
         elevation_deg=elevation_deg,
         rain_inv_ccdf=rain_inv_ccdf,
+        es_ecef=np.ravel(global_coord_sys.enu2ecef(
+            es_geom.x_global, es_geom.y_global, es_geom.z_global
+        )).astype(float),
     )
 
 
@@ -485,13 +492,25 @@ def _compute_system_interference(
     selected_off_axis: np.ndarray,
     rain_att: float,
     overlap_db: float,
+    pfd_per_sat: np.ndarray | None = None,
 ) -> float:
     """
     Interference power [dBW in ref bandwidth] from one NGSO system's
     selected satellites into one GSO link, including band overlap.
+
+    pfd_per_sat: pfd [dBW/m^2 in ref bandwidth] of each selected satellite
+    at the earth station; required for PFD_MASK, unused otherwise.
     """
     tx = sys.tx_model
-    if tx.model != "CONSTANT_PFD_AT_GND":
+    if tx.model == "CONSTANT_PFD_AT_GND":
+        pfd = tx.pfd_at_ref_bandwidth_dBW_m2
+    elif tx.model == "PFD_MASK":
+        if pfd_per_sat is None:
+            raise ValueError(
+                "PFD_MASK needs the pfd of each selected satellite"
+            )
+        pfd = np.asarray(pfd_per_sat, dtype=float)
+    else:
         raise ValueError(f"Unsupported TX model: {tx.model}")
 
     ant_rx_gain = es_ant_gain_1428(
@@ -500,7 +519,7 @@ def _compute_system_interference(
         ctx.es_rx_ant_d_lmbda,
     )
     interf_pow_per_sat = (
-        tx.pfd_at_ref_bandwidth_dBW_m2
+        pfd
         + 10 * np.log10(ctx.lmbda**2 / (4 * np.pi))
         + ant_rx_gain - rain_att + overlap_db
     )
@@ -562,9 +581,23 @@ def _select_satellites(
     Apply the system's visibility / GSO arc avoidance filters and pick
     its n_co_channel satellites. Returns the selected off-axis angles.
     """
+    return off_axis[_select_satellite_indices(sys, off_axis, elevation, rng)]
+
+
+def _select_satellite_indices(
+    sys: ParametersNGSO,
+    off_axis: np.ndarray,
+    elevation: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """
+    Same selection as _select_satellites, returning the indices of the
+    selected satellites in the system's satellite arrays.
+    """
     visible = elevation > sys.minimum_elevation
     if sys.gso_protection_avoidance_angle is not None:
         visible &= off_axis > sys.gso_protection_avoidance_angle
+    visible_idx = np.flatnonzero(visible)
     off_axis = off_axis[visible]
     elevation = elevation[visible]
 
@@ -578,7 +611,45 @@ def _select_satellites(
     else:
         raise ValueError(f"Unknown selection strategy {sys.selection_strategy}")
 
-    return off_axis[selected]
+    return visible_idx[selected]
+
+
+def _load_pfd_masks(
+    sys: ParametersNGSO, ref_bandwidth_Hz: float
+) -> tuple[list[PfdMask], np.ndarray, np.ndarray] | None:
+    """
+    For a PFD_MASK system: its masks (one per orbit), the orbit index of each
+    satellite (in the order the satellites are stacked) and, per orbit, the
+    dB to add to convert the mask's reference bandwidth to ref_bandwidth_Hz
+    (flat spectrum). None for other tx models.
+    """
+    if sys.tx_model.model != "PFD_MASK":
+        return None
+    masks = [PfdMask.load(f) for f in sys.tx_model.mask_files]
+    orbit_of_sat = np.concatenate([
+        np.full(p.n_planes * p.sats_per_plane, k)
+        for k, p in enumerate(sys.orbits)
+    ])
+    bw_db = np.array([
+        10 * np.log10(ref_bandwidth_Hz / m.ref_bandwidth_Hz) for m in masks
+    ])
+    return masks, orbit_of_sat, bw_db
+
+
+def _mask_pfd(
+    mask_info: tuple[list[PfdMask], np.ndarray, np.ndarray],
+    sat_ecef: np.ndarray,
+    sat_idx: np.ndarray,
+    es_ecef: np.ndarray,
+) -> np.ndarray:
+    """pfd [dBW/m^2 in ref bandwidth] of the satellites sat_idx at es_ecef."""
+    masks, orbit_of_sat, bw_db = mask_info
+    pfd = np.empty(len(sat_idx))
+    orbits = orbit_of_sat[sat_idx]
+    for k in np.unique(orbits):
+        sel = orbits == k
+        pfd[sel] = masks[k].pfd_towards(sat_ecef[sel], es_ecef) + bw_db[k]
+    return pfd
 
 
 def run_simulation(
@@ -607,6 +678,10 @@ def run_simulation(
     n_sats_per_sys = [
         sum(p.n_planes * p.sats_per_plane for p in sys.orbits)
         for sys in par.ngso_systems
+    ]
+
+    mask_info_per_sys = [
+        _load_pfd_masks(sys, par.ref_bandwidth_Hz) for sys in par.ngso_systems
     ]
 
     gso_contexts = [_build_gso_link_context(gso_par) for gso_par in par.gso_links]
@@ -733,13 +808,24 @@ def run_simulation(
                         off_axis = ctx.es_geom.get_off_axis_angle(
                             ngso_geom_per_sys[k]
                         )[0]
-                        selected_off_axis = _select_satellites(
+                        idx = _select_satellite_indices(
                             sys, off_axis, elevation_per_sys[k], step_rng
                         )
+                        pfd_per_sat = None
+                        if mask_info_per_sys[k] is not None:
+                            x, y, z = ngso_ecef[k]
+                            sat_ecef = np.stack(
+                                [x[idx, i], y[idx, i], z[idx, i]], axis=-1
+                            )
+                            pfd_per_sat = _mask_pfd(
+                                mask_info_per_sys[k], sat_ecef, idx,
+                                ctx.es_ecef,
+                            )
                         interf_pow_per_system[sys.label] = (
                             _compute_system_interference(
-                                ctx, sys, selected_off_axis,
+                                ctx, sys, off_axis[idx],
                                 rain_att, overlap_db[ctx.label][k],
+                                pfd_per_sat,
                             )
                         )
                     metrics = _compute_gso_link_metrics(

@@ -133,9 +133,15 @@ class ParametersNGSOTxModel(ParametersBase):
     """
     Transmit model for the NGSO constellation.
 
-    Only CONSTANT_PFD_AT_GND is implemented today; the structure makes it
-    easy to add per-satellite EIRP models later without touching the parent
-    class.
+    CONSTANT_PFD_AT_GND: every selected satellite produces
+    pfd_at_ref_bandwidth_dBW_m2 at the GSO earth station.
+
+    PFD_MASK: each selected satellite produces the pfd its orbit's mask gives
+    towards the GSO earth station (Rec. ITU-R S.1503-3 (latitude, azimuth,
+    elevation) masks, see sharc.satellite.ngso.pfd_mask). mask_files holds
+    one .npz file per entry of the system's orbits, in the same order. The
+    mask values are converted from the mask's reference bandwidth to
+    ref_bandwidth_Hz assuming a flat spectrum.
     """
     section_name: str = "tx_model"
     nested_parameters_enabled: bool = True
@@ -147,13 +153,20 @@ class ParametersNGSOTxModel(ParametersBase):
     # Power flux density at the reference bandwidth, dBW/m²
     pfd_at_ref_bandwidth_dBW_m2: float = -113.0
 
+    # --- PFD_MASK parameters ---
+    # One pfd mask file (.npz) per orbit of the system, same order.
+    # Relative paths are relative to the working directory.
+    mask_files: list = None
+
     def validate(self, ctx: str):
-        supported = {"CONSTANT_PFD_AT_GND"}
+        supported = {"CONSTANT_PFD_AT_GND", "PFD_MASK"}
         if self.model not in supported:
             raise ValueError(
                 f"{ctx}.model '{self.model}' is not supported. "
                 f"Choose from: {supported}"
             )
+        if self.model == "PFD_MASK" and not self.mask_files:
+            raise ValueError(f"{ctx}.mask_files must be set for PFD_MASK")
         super().validate(ctx)
 
 
@@ -240,6 +253,13 @@ class ParametersNGSO(ParametersBase):
             raise ValueError(f"{ctx}.orbits must contain at least one orbit.")
         for i, orbit in enumerate(self.orbits):
             orbit.validate(f"{ctx}.orbits[{i}]")
+        if (self.tx_model.model == "PFD_MASK"
+                and len(self.tx_model.mask_files or []) != len(self.orbits)):
+            raise ValueError(
+                f"{ctx}.tx_model.mask_files must have one file per orbit "
+                f"({len(self.orbits)}), got "
+                f"{len(self.tx_model.mask_files or [])}"
+            )
         super().validate(ctx)
 
 
