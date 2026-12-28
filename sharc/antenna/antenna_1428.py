@@ -1,13 +1,19 @@
 import numpy as np
+from numba import njit
 
 
 def es_ant_gain_1428(off_axis, ant_gain, d_over_lmbda):
-    off_axis = np.atleast_1d(off_axis)
-    g = np.zeros_like(off_axis)
-
     if d_over_lmbda < 20:
         raise ValueError("ma burro")
-    elif d_over_lmbda <= 25:
+    off_axis = np.atleast_1d(np.asarray(off_axis, dtype=np.float64))
+    return _es_ant_gain_1428(off_axis, float(ant_gain), float(d_over_lmbda))
+
+
+@njit(cache=True)
+def _es_ant_gain_1428(off_axis, ant_gain, d_over_lmbda):
+    g = np.zeros_like(off_axis)
+
+    if d_over_lmbda <= 25:
         g_max = 20*np.log10(d_over_lmbda) + 7.7
         g1 = 29 - 25 * np.log10(95/d_over_lmbda)
         phi_m = 20 / d_over_lmbda * np.sqrt(g_max - g1)
